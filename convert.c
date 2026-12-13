@@ -423,6 +423,18 @@ static void process_format(convert_t *convert, bcf1_t *line, fmt_t *fmt, int isa
     else
         bcf_fmt_array(str, fmt->fmt->n, fmt->fmt->type, fmt->fmt->p + isample*fmt->fmt->size);
 }
+
+// Like bcf_format_gt(), omit the leading phase indicator.
+static inline int format_short_diploid_gt(const uint8_t *gt, char *text)
+{
+    if ( gt[0] > bcf_gt_phased(9) || gt[1] > bcf_gt_phased(9) ) return 0;
+    static const char alleles[] = ".0123456789";
+    text[0] = alleles[bcf_gt_allele(gt[0]) + 1];
+    text[1] = bcf_gt_is_phased(gt[1]) ? '|' : '/';
+    text[2] = alleles[bcf_gt_allele(gt[1]) + 1];
+    return 1;
+}
+
 static void process_gt(convert_t *convert, bcf1_t *line, fmt_t *fmt, int isample, kstring_t *str)
 {
     if ( !fmt->ready )
@@ -435,6 +447,49 @@ static void process_gt(convert_t *convert, bcf1_t *line, fmt_t *fmt, int isample
     }
     bcf_format_gt(fmt->fmt, isample, str);
 }
+// Return the number of samples written for a separator/%GT group without a sample mask.
+static int append_gt_columns(convert_t *convert, bcf1_t *line, fmt_t *group, int nfields, kstring_t *str)
+{
+    if ( nfields != 2 || group[0].type != T_SEP || group[1].type != T_GT ) return 0;
+    const char *separator = group[0].key;
+    if ( !separator || !separator[0] || separator[1] ) return 0;
+    if ( convert->nsamples <= 0 || (convert->subset_samples && *convert->subset_samples) ) return 0;
+
+    init_format(convert, line, &group[1]);
+    bcf_fmt_t *field = group[1].fmt;
+    if ( !field || field->type != BCF_BT_INT8 || field->n != 2 ) return 0;
+
+    const char prefix = separator[0];
+    const size_t column_width = sizeof("\t0/0") - 1;
+    if ( (size_t)convert->nsamples > (SIZE_MAX - 1) / column_width
+         || ks_expand(str, (size_t)convert->nsamples * column_width + 1) < 0 )
+        error("Out of memory formatting genotypes\n");
+
+    char *column = str->s + str->l;
+    for (int sample=0; sample<convert->nsamples; sample++)
+    {
+        int isample = convert->samples[sample];
+        const uint8_t *gt = field->p + (size_t)isample * field->size;
+        if ( format_short_diploid_gt(gt, column+1) )
+        {
+            column[0] = prefix;
+            column += column_width;
+            continue;
+        }
+
+        // The general formatter may use more space and move the buffer.
+        str->l = column - str->s;
+        size_t remaining = (size_t)(convert->nsamples - sample - 1) * column_width;
+        if ( kputc(prefix, str) < 0 || bcf_format_gt(field, isample, str) < 0
+             || ks_expand(str, remaining + 1) < 0 )
+            error("Out of memory formatting genotypes\n");
+        column = str->s + str->l;
+    }
+    *column = 0;
+    str->l = column - str->s;
+    return convert->nsamples;
+}
+
 static void process_tgt(convert_t *convert, bcf1_t *line, fmt_t *fmt, int isample, kstring_t *str)
 {
     if ( !fmt->ready )
@@ -1870,7 +1925,8 @@ int convert_line(convert_t *convert, bcf1_t *line, kstring_t *str)
                 convert->fmt[j].ready = 0;
                 j++;
             }
-            for (js=0; js<convert->nsamples; js++)
+            js = append_gt_columns(convert, line, &convert->fmt[i], j-i, str);
+            for (; js<convert->nsamples; js++)
             {
                 // Skip samples when filtering was requested
                 int ks = convert->samples[js];
